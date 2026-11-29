@@ -61,6 +61,8 @@ export function Scanner(props: {
   const [torch, setTorch] = useState(false);
   // The light can only be switched once the camera runs; before that Android throws "Camera is not active".
   const [cameraRunning, setCameraRunning] = useState(false);
+  // shortcut: what the frame thread is doing, shown in development builds to tune detection on a phone; remove once it works.
+  const [debug, setDebug] = useState('');
   // Where this batch goes: chosen on the sheet, else the one named in settings, else ask.
   const [chosenTarget, setChosenTarget] = useState<Target | undefined>();
   const settingsFolder = folders.find((f) => f.id === settings.batchTarget);
@@ -192,6 +194,8 @@ export function Scanner(props: {
 
   const { resizer } = useResizer({ ...DETECT, channelOrder: 'rgb', dataType: 'uint8', scaleMode: 'stretch', pixelLayout: 'interleaved' });
   const lastRun = useMemo(() => createSynchronizable(0), []);
+  const reportDebug = useCallback((text: string) => setDebug(text), []);
+  const frameStats = useMemo(() => createSynchronizable({ frames: 0, cards: 0, since: 0 }), []);
   const onFrame = useCallback(
     (frame: Frame) => {
       'worklet';
@@ -202,13 +206,21 @@ export function Scanner(props: {
         const small = resizer.resize(frame);
         const quad = findCard(new Uint8Array(small.getPixelBuffer()), DETECT.width, DETECT.height);
         small.dispose();
+        const s = frameStats.getDirty();
+        const stats = { frames: s.frames + 1, cards: s.cards + (quad ? 1 : 0), since: s.since || now };
+        if (now - stats.since > 1000) {
+          scheduleOnRN(reportDebug, `${stats.frames} frames/s, card in ${stats.cards}, frame ${frame.width}x${frame.height}`);
+          frameStats.setBlocking({ frames: 0, cards: 0, since: now });
+        } else frameStats.setBlocking(stats);
         const corners = quad && scaleQuad(quad, frame.width / DETECT.width, frame.height / DETECT.height).map((p) => frame.convertFramePointToCameraPoint(p));
         scheduleOnRN(handleCorners, corners);
+      } catch (e) {
+        scheduleOnRN(reportDebug, `frame error: ${String(e)}`);
       } finally {
         frame.dispose();
       }
     },
-    [resizer, lastRun, handleCorners],
+    [resizer, lastRun, handleCorners, frameStats, reportDebug],
   );
   const frameOutput = useFrameOutput({
     targetResolution: { width: 480, height: 640 },
@@ -329,12 +341,23 @@ export function Scanner(props: {
         }}
       >
         <Text style={[styles.text, { textShadowColor: 'black', textShadowRadius: 4 }]}>{status}</Text>
+        {__DEV__ && !!debug && <Text style={[styles.muted, { textShadowColor: 'black', textShadowRadius: 4 }]}>{debug}</Text>}
         {message && (
           <Pressable onPress={() => setSearching(true)} style={styles.pill} accessibilityRole="button">
             <Text style={styles.error}>{message}</Text>
           </Pressable>
         )}
       </View>
+
+      {/* Manual shutter: scans what the camera shows when the outline does not find the card. */}
+      {canCapture && (
+        <Pressable
+          onPress={capture}
+          accessibilityRole="button"
+          accessibilityLabel="Scan now"
+          style={{ position: 'absolute', bottom: 64, alignSelf: 'center', width: 60, height: 60, borderRadius: 30, borderWidth: 4, borderColor: colors.text, backgroundColor: 'rgba(255,255,255,0.25)' }}
+        />
+      )}
 
       {/* Bottom: where the batch goes and the defaults in use. */}
       <View style={[styles.row, { position: 'absolute', bottom: 12, left: 12, right: 12, justifyContent: 'space-between' }]}>
