@@ -392,7 +392,7 @@ export function Scanner(props: {
           busy={!!busy}
           onAdd={() =>
             run('Adding', async () => {
-              await add(pick);
+              setNote(await add(pick)); // "Added … Wrong?" in Normal mode too
               setPick(null);
             })
           }
@@ -400,7 +400,12 @@ export function Scanner(props: {
             setPick(null);
             setSearching(true);
           }}
-          onClose={() => setPick(null)}
+          onClose={() => {
+            // "Scan again": the same card may be photographed again at once.
+            setPick(null);
+            track.current = { ...track.current, waiting: false, samples: [] };
+            setWaiting(false);
+          }}
         />
       )}
 

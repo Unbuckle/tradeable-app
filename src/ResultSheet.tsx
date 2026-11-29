@@ -76,7 +76,7 @@ export function ResultSheet(props: {
               .join(' · ')}
           </Text>
           <Pressable onPress={props.onClose} accessibilityRole="button" style={{ alignSelf: 'flex-start' }}>
-            <Text style={styles.muted}>Skip</Text>
+            <Text style={{ color: colors.green, fontWeight: '700' }}>Scan again</Text>
           </Pressable>
         </View>
       </View>
