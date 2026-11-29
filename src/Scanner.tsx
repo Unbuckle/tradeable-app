@@ -76,13 +76,6 @@ export function Scanner(props: {
   const [lastFolder, setLastFolder] = useState<string | null>(null);
   const [pick, setPick] = useState<Pick | null>(null);
   const [searching, setSearching] = useState(false);
-  const [note, setNote] = useState<Added | null>(null);
-  // The "Added … Wrong?" note goes away by itself; the "N scanned" list keeps Undo for later.
-  useEffect(() => {
-    if (!note) return;
-    const timer = setTimeout(() => setNote(null), 6000);
-    return () => clearTimeout(timer);
-  }, [note]);
   const [added, setAdded] = useState<Added[]>([]);
   const [showSession, setShowSession] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -154,7 +147,7 @@ export function Scanner(props: {
       if (!candidates.length) throw new Error('No match. Hold the card flat in good light, or search by name.');
       const choice = pickFor(candidates, read);
       if (settings.mode === 'normal') return setPick(choice);
-      setNote(await add(choice));
+      await add(choice);
     });
 
   // Live outline: the frame thread looks for the card about 12 times a second and hands its corners over here.
@@ -207,7 +200,16 @@ export function Scanner(props: {
       'worklet';
       try {
         const now = Date.now();
-        if (!resizer || now - lastRun.getDirty() < DETECT_EVERY_MS) return;
+        const seen = frameStats.getDirty();
+        if (!resizer) {
+          // shortcut: diagnostics while tuning on a phone; remove with the debug line.
+          if (now - (seen.since || now) > 1000) {
+            scheduleOnRN(reportDebug, 'frames arrive, but the resizer is not ready');
+            frameStats.setBlocking({ frames: 0, cards: 0, since: now });
+          } else if (!seen.since) frameStats.setBlocking({ ...seen, since: now });
+          return;
+        }
+        if (now - lastRun.getDirty() < DETECT_EVERY_MS) return;
         lastRun.setBlocking(now);
         const small = resizer.resize(frame);
         const quad = findCard(new Uint8Array(small.getPixelBuffer()), DETECT.width, DETECT.height);
@@ -240,15 +242,14 @@ export function Scanner(props: {
     run('Undoing', async () => {
       await undoAdd(entry.item, entry.quantity);
       setAdded((list) => list.map((e) => (e === entry ? { ...e, undone: true } : e)));
-      if (note === entry) setNote(null);
     });
 
-  /** "Wrong?": takes the Lightning add back and opens the choice for that card. */
-  const wrong = (entry: Added) =>
+  /** "Edit" in the scanned list: takes the card back out and opens its choice again (printing, finish, condition). */
+  const edit = (entry: Added) =>
     run('Undoing', async () => {
       await undoAdd(entry.item, entry.quantity);
       setAdded((list) => list.map((e) => (e === entry ? { ...e, undone: true } : e)));
-      setNote(null);
+      setShowSession(false);
       setPick(entry.pick);
     });
 
@@ -347,7 +348,11 @@ export function Scanner(props: {
         }}
       >
         <Text style={[styles.text, { textShadowColor: 'black', textShadowRadius: 4 }]}>{status}</Text>
-        {__DEV__ && !!debug && <Text style={[styles.muted, { textShadowColor: 'black', textShadowRadius: 4 }]}>{debug}</Text>}
+        {__DEV__ && (
+          <Text style={[styles.muted, { textShadowColor: 'black', textShadowRadius: 4 }]}>
+            {debug || `no camera frames yet · ${watching ? 'watching' : 'paused'} · resizer ${resizer ? 'ready' : 'not ready'} · camera ${cameraRunning ? 'running' : 'not started'}`}
+          </Text>
+        )}
         {message && (
           <Pressable onPress={() => setSearching(true)} style={styles.pill} accessibilityRole="button">
             <Text style={styles.error}>{message}</Text>
@@ -377,16 +382,6 @@ export function Scanner(props: {
         </Pressable>
       </View>
 
-      {note && !pick && (
-        <View style={[styles.pill, styles.row, { position: 'absolute', bottom: 64, left: 12, right: 12, borderRadius: 12, justifyContent: 'space-between' }]}>
-          <Text style={[styles.text, { flex: 1 }]} numberOfLines={2}>
-            Added {note.pick.candidates[note.pick.chosen].product_name} · {describe(note.pick.candidates[note.pick.chosen])} · to {target?.name}
-          </Text>
-          <Pressable onPress={() => wrong(note)} disabled={!!busy} accessibilityRole="button">
-            <Text style={{ color: colors.green, fontWeight: '700' }}>Wrong?</Text>
-          </Pressable>
-        </View>
-      )}
 
       {pick && target && (
         <ResultSheet
@@ -398,7 +393,7 @@ export function Scanner(props: {
           busy={!!busy}
           onAdd={() =>
             run('Adding', async () => {
-              setNote(await add(pick)); // "Added … Wrong?" in Normal mode too
+              await add(pick);
               setPick(null);
             })
           }
@@ -455,9 +450,14 @@ export function Scanner(props: {
                 {entry.pick.candidates[entry.pick.chosen].product_name} · {describe(entry.pick.candidates[entry.pick.chosen])}
               </Text>
               {!entry.undone && (
-                <Pressable onPress={() => undo(entry)} disabled={!!busy} accessibilityRole="button">
-                  <Text style={{ color: colors.green }}>Undo</Text>
-                </Pressable>
+                <View style={[styles.row, { gap: 16 }]}>
+                  <Pressable onPress={() => edit(entry)} disabled={!!busy} accessibilityRole="button" accessibilityLabel="Edit this card">
+                    <Text style={{ color: colors.green, fontWeight: '700' }}>Edit</Text>
+                  </Pressable>
+                  <Pressable onPress={() => undo(entry)} disabled={!!busy} accessibilityRole="button" accessibilityLabel="Remove this card">
+                    <Text style={{ color: colors.muted }}>Remove</Text>
+                  </Pressable>
+                </View>
               )}
             </View>
           ))}
