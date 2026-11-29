@@ -16,7 +16,9 @@
     },
     "android": {
       "package": "app.tradeable.companion",
-      "permissions": ["android.permission.CAMERA"],
+      "permissions": [
+        "android.permission.CAMERA"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#2A2233",
         "foregroundImage": "./assets/adaptive-icon.png"
@@ -29,7 +31,15 @@
     "plugins": [
       "expo-secure-store",
       "expo-image",
-      "expo-font"
+      "expo-font",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "minSdkVersion": 26
+          }
+        }
+      ]
     ],
     "owner": "tradeable-expo-devs-team",
     "extra": {
