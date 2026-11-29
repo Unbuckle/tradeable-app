@@ -59,6 +59,8 @@ export function Scanner(props: {
   const { hasPermission, requestPermission } = useCameraPermission();
   const { width: viewWidth } = useWindowDimensions();
   const [torch, setTorch] = useState(false);
+  // The light can only be switched once the camera runs; before that Android throws "Camera is not active".
+  const [cameraRunning, setCameraRunning] = useState(false);
   // Where this batch goes: chosen on the sheet, else the one named in settings, else ask.
   const [chosenTarget, setChosenTarget] = useState<Target | undefined>();
   const settingsFolder = folders.find((f) => f.id === settings.batchTarget);
@@ -261,7 +263,9 @@ export function Scanner(props: {
         outputs={[photoOutput, frameOutput]}
         // The app stays portrait: keep frames and photos portrait too, however the phone is turned.
         orientationSource="interface"
-        torchMode={torch ? 'on' : 'off'}
+        torchMode={cameraRunning ? (torch ? 'on' : 'off') : undefined}
+        onStarted={() => setCameraRunning(true)}
+        onStopped={() => setCameraRunning(false)}
       />
       {watching && outline && (
         <Svg pointerEvents="none" style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}>
