@@ -1,8 +1,8 @@
 import { Image } from 'expo-image';
 import { useEffect, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import type { Printing, Schemas } from './api';
-import { marketPrice } from './catalog';
+import { marketPrice, printingsOfCard } from './catalog';
 import { Chips } from './Chips';
 import { imageUrl } from './images';
 import { wantedFinish } from './scan-rules';
@@ -44,10 +44,24 @@ export function ResultSheet(props: {
   }, [printing]);
   const price = priced?.id === printing.id ? priced.cents : null;
 
+  // Every other printing of the best match's card joins the choices, after the scan's own candidates.
+  const productId = pick.candidates[0].product_id;
+  const [others, setOthers] = useState<{ productId: string; printings: Printing[] } | null>(null);
+  useEffect(() => {
+    printingsOfCard(productId).then(
+      (printings) => setOthers({ productId, printings }),
+      () => {}, // the scan's candidates still show
+    );
+  }, [productId]);
+  const choices = [
+    ...pick.candidates,
+    ...(others?.productId === productId ? others.printings : []).filter((p) => !pick.candidates.some((c) => c.id === p.id)),
+  ];
+
   const singles = printing.skus.filter((s) => s.category === 'single' && s.is_active);
   const set = (change: Partial<Pick>) => props.onChange({ ...pick, ...change });
   const choose = (index: number) =>
-    set({ chosen: index, finish: wantedFinish(pick.candidates[index].skus, props.preferFoil, pick.foilMark) });
+    set({ candidates: choices, chosen: index, finish: wantedFinish(choices[index].skus, props.preferFoil, pick.foilMark) });
 
   return (
     <Sheet onClose={props.onClose}>
@@ -89,29 +103,31 @@ export function ResultSheet(props: {
       />
       <Chips items={unique(singles.map((s) => s.language))} selected={pick.language} onSelect={(language) => set({ language })} />
 
-      {pick.candidates.length > 1 && (
-        <View style={[styles.row, { flexWrap: 'wrap' }]}>
-          {pick.candidates.map((p, i) =>
-            i === pick.chosen ? null : (
-              <Pressable
-                key={p.id}
-                onPress={() => choose(i)}
-                accessibilityRole="button"
-                style={[styles.card, styles.row, { padding: 8, flexGrow: 1, flexBasis: '45%' }]}
-              >
-                <Image source={imageUrl(p.images.front?.small)} style={{ width: 28, height: 39, borderRadius: 4, backgroundColor: colors.mauve }} />
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.text, { fontWeight: '700' }]}>
+      {choices.length > 1 && (
+        <>
+          <Text style={styles.muted}>Not this printing? {choices.length - 1} more, swipe sideways:</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }} keyboardShouldPersistTaps="handled">
+            {choices.map((p, i) =>
+              i === pick.chosen ? null : (
+                <Pressable
+                  key={p.id}
+                  onPress={() => choose(i)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${p.set_name} ${p.collector_number ?? ''}`}
+                  style={[styles.card, { padding: 6, width: 92, alignItems: 'center', gap: 4 }]}
+                >
+                  <Image source={imageUrl(p.images.front?.small)} style={{ width: 72, height: 100, borderRadius: 5, backgroundColor: colors.mauve }} />
+                  <Text style={[styles.text, { fontWeight: '700', fontSize: 13 }]} numberOfLines={1}>
                     {p.set_code.toUpperCase()} {p.collector_number}
                   </Text>
-                  <Text style={styles.muted} numberOfLines={1}>
+                  <Text style={[styles.muted, { fontSize: 11 }]} numberOfLines={1}>
                     {p.set_name}
                   </Text>
-                </View>
-              </Pressable>
-            ),
-          )}
-        </View>
+                </Pressable>
+              ),
+            )}
+          </ScrollView>
+        </>
       )}
 
       <View style={[styles.row, { justifyContent: 'center' }]}>
