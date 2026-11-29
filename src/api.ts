@@ -8,7 +8,7 @@ export type CollectionItem = Schemas['CollectionItem'];
 export type Account = Schemas['Account'];
 
 export const API_URL = (
-  process.env.EXPO_PUBLIC_API_URL ?? 'https://nexus-dev-run-web-679212846149.europe-north2.run.app'
+  process.env.EXPO_PUBLIC_API_URL ?? 'https://alpha.tradeable.cards'
 ).replace(/\/$/, '');
 
 /** An RFC 7807 problem from the API; `code` is the `ERR_*` value. */
@@ -69,16 +69,28 @@ export async function signOut(): Promise<void> {
   }
 }
 
-async function refreshTokens(): Promise<boolean> {
-  const refresh = await SecureStore.getItemAsync(REFRESH);
-  if (!refresh) return false;
-  const response = await fetch(`${API_URL}/api/v1/identity/sessions/refresh`, {
-    method: 'POST',
-    headers: { cookie: `nx_rt=${refresh}` },
+let refreshing: Promise<boolean> | null = null;
+
+/**
+ * One refresh at a time: when the app opens, several calls find the access token expired at once. Each refresh
+ * replaces the refresh token, and the server treats a second use of the old one as theft and ends the session,
+ * which signed the member out on every start.
+ */
+function refreshTokens(): Promise<boolean> {
+  refreshing ??= (async () => {
+    const refresh = await SecureStore.getItemAsync(REFRESH);
+    if (!refresh) return false;
+    const response = await fetch(`${API_URL}/api/v1/identity/sessions/refresh`, {
+      method: 'POST',
+      headers: { cookie: `nx_rt=${refresh}` },
+    });
+    if (!response.ok) return false;
+    await storeTokens(response);
+    return true;
+  })().finally(() => {
+    refreshing = null;
   });
-  if (!response.ok) return false;
-  await storeTokens(response);
-  return true;
+  return refreshing;
 }
 
 /** Calls `/api/v1/...` with the stored access token, refreshing it once when it has expired. */

@@ -1,33 +1,105 @@
-import { CameraView, useCameraPermissions } from 'expo-camera';
-import { Image } from 'expo-image';
-import { useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { API_URL, ApiError, type CollectionItem, type Printing, type Schemas } from './api';
-import { addToCollection, conditions, findPrinting, pickSku, type Preferences, undoAdd } from './catalog';
-import { parseCollectorLine } from './collector-line';
-import { canReadText, readText } from './text-recognition';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Pressable, Text, useWindowDimensions, View } from 'react-native';
+import Svg, { Polygon } from 'react-native-svg';
+import {
+  Camera,
+  type CameraRef,
+  type Frame,
+  useCameraPermission,
+  useFrameOutput,
+  usePhotoOutput,
+} from 'react-native-vision-camera';
+import { createSynchronizable, scheduleOnRN } from 'react-native-worklets';
+import { ApiError, type CollectionItem, type Printing, type Schemas } from './api';
+import { findCard } from './card-detector';
+import { coverQuad, isSteady, type Quad, type Sample, scaleQuad, smoothQuad } from './card-outline';
+import { type CardRead, readCard } from './card-reader';
+import { addToCollection, findPrinting, recognizePhoto, undoAdd } from './catalog';
+import { NameSearch } from './NameSearch';
+import { shrinkPhoto } from './photo';
+import { type Pick, ResultSheet } from './ResultSheet';
+import { BatchSheet, type Target } from './BatchSheet';
+import { pickSku, type ScanSettings, defaultsSummary, wantedFinish } from './scan-rules';
+import { loadLastFolder, saveLastFolder } from './settings';
+import { Sheet } from './Sheet';
+import { readLines } from './text-recognition';
 import { colors, styles } from './theme';
 
 interface Added {
   item: CollectionItem;
+  quantity: number;
   undone: boolean;
+  /** The choice it was added from, for "Wrong?". */
+  pick: Pick;
 }
 
-const imageUrl = (url?: string) => (url && !/^https?:/.test(url) ? `${API_URL}${url}` : url);
+/** The small portrait image the outline is looked for in, about 12 times a second. */
+const DETECT = { width: 192, height: 256 };
+const DETECT_EVERY_MS = 80;
 
-export function Scanner({ onSignedOut }: { onSignedOut: () => void }) {
-  const camera = useRef<CameraView>(null);
-  const [permission, requestPermission] = useCameraPermissions();
-  const [setCode, setSetCode] = useState('');
-  const [number, setNumber] = useState('');
-  const [printing, setPrinting] = useState<Printing | null>(null);
-  const [skuId, setSkuId] = useState<string | null>(null);
-  // Condition, finish and language stay set between scans.
-  const [prefs, setPrefs] = useState<Preferences>({ condition: 1, finish: 'nonfoil', language: 'en' });
-  const [conditionList, setConditionList] = useState<Schemas['CatalogReferenceItem'][]>([]);
+/** Every n-th pixel of a camera brightness plane, as a DETECT-sized grayscale image for the card finder. */
+function sampleLuma(plane: Uint8Array, width: number, height: number, bytesPerRow: number): Uint8Array {
+  'worklet';
+  const out = new Uint8Array(DETECT.width * DETECT.height);
+  for (let y = 0; y < DETECT.height; y++) {
+    const row = Math.floor((y * height) / DETECT.height) * bytesPerRow;
+    for (let x = 0; x < DETECT.width; x++) out[y * DETECT.width + x] = plane[row + Math.floor((x * width) / DETECT.width)]!;
+  }
+  return out;
+}
+/** The outline must stay roughly in place this long before the photo is taken (a hand-held card always wobbles). */
+const HOLD_MS = 200;
+/** How far the corners may move meanwhile, as a share of the screen width. */
+const WOBBLE = 0.1;
+/** Detections without a card before the outline goes away. */
+const LOST_AFTER = 3;
+
+export function Scanner(props: {
+  settings: ScanSettings;
+  onSettingsChange: (settings: ScanSettings) => void;
+  onOpenSettings: () => void;
+  conditions: Schemas['CatalogReferenceItem'][];
+  folders: Schemas['CollectionFolder'][];
+  onSignedOut: () => void;
+  /** Settings are open over the scanner: stop taking photos. */
+  paused: boolean;
+}) {
+  const { settings, folders } = props;
+  const camera = useRef<CameraRef>(null);
+  const { hasPermission, requestPermission } = useCameraPermission();
+  const { width: viewWidth } = useWindowDimensions();
+  const [torch, setTorch] = useState<boolean | null>(null); // null until the light is first used
+  // The light can only be switched once the camera runs; before that Android throws "Camera is not active".
+  const [cameraRunning, setCameraRunning] = useState(false);
+  // shortcut: what the frame thread is doing, shown in development builds to tune detection on a phone; remove once it works.
+  const [debug, setDebug] = useState('');
+  // Where this batch goes: chosen on the sheet, else the one named in settings, else ask.
+  const [chosenTarget, setChosenTarget] = useState<Target | undefined>();
+  const settingsFolder = folders.find((f) => f.id === settings.batchTarget);
+  const target: Target | undefined =
+    chosenTarget ??
+    (settings.batchTarget === 'unfiled'
+      ? { folderId: null, name: 'Unsorted' }
+      : settingsFolder && { folderId: settingsFolder.id, name: settingsFolder.name });
+  const [changingTarget, setChangingTarget] = useState(false);
+  const choosingTarget = changingTarget || !target;
+  const [lastFolder, setLastFolder] = useState<string | null>(null);
+  const [pick, setPick] = useState<Pick | null>(null);
+  const [searching, setSearching] = useState(false);
   const [added, setAdded] = useState<Added[]>([]);
+  const [showSession, setShowSession] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  // The live outline in screen points, and what it did lately.
+  const [outline, setOutline] = useState<Quad | null>(null);
+  // `waiting`: after a photo, the card in view has been dealt with; wait until it leaves before taking the next.
+  const track = useRef({ samples: [] as Sample[], misses: 0, shown: null as Quad | null, waiting: false });
+  const [waiting, setWaiting] = useState(false);
+
+  useEffect(() => {
+    loadLastFolder().then(setLastFolder);
+  }, []);
 
   async function run(label: string, work: () => Promise<void>) {
     setBusy(label);
@@ -35,193 +107,370 @@ export function Scanner({ onSignedOut }: { onSignedOut: () => void }) {
     try {
       await work();
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) return onSignedOut();
+      if (e instanceof ApiError && e.status === 401) return props.onSignedOut();
       setMessage(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
   }
 
-  useEffect(() => {
-    conditions().then(setConditionList, (e: Error) => setMessage(e.message));
-  }, []);
-
-  async function lookUp(code: string, collectorNumber: string, wanted: Preferences) {
-    setPrinting(null);
-    const found = await findPrinting(code, collectorNumber);
-    setPrinting(found);
-    setSkuId(pickSku(found.skus, wanted)?.id ?? null);
+  /** The choice for these printings, best first, with the batch defaults and what the card itself showed. */
+  function pickFor(candidates: Printing[], read: CardRead | null): Pick {
+    const foilMark = read?.foil ?? null;
+    return {
+      candidates,
+      chosen: 0,
+      foilMark,
+      finish: wantedFinish(candidates[0].skus, settings.preferFoil, foilMark),
+      language: read?.language ?? settings.language,
+      condition: settings.condition,
+      quantity: 1,
+    };
   }
 
-  const scan = () =>
-    run('Reading card', async () => {
-      const photo = await camera.current?.takePictureAsync({ quality: 0.8 });
-      if (!photo) return;
-      const line = parseCollectorLine(await readText(photo.uri));
-      if (!line.setCode || !line.collectorNumber) {
-        if (line.collectorNumber) setNumber(line.collectorNumber);
-        throw new Error('Could not read the set code and number. Type them in, or try again closer.');
+  async function add(choice: Pick) {
+    const printing = choice.candidates[choice.chosen];
+    const sku = pickSku(printing.skus, choice);
+    if (!sku || !target) throw new Error('This printing has no single card to add.');
+    const item = await addToCollection(sku.id, choice.condition, target.folderId, choice.quantity);
+    const entry = { item, quantity: choice.quantity, undone: false, pick: choice };
+    setAdded((list) => [entry, ...list]);
+    if (target.folderId) saveLastFolder(target.folderId);
+    return entry;
+  }
+
+  const photoOutput = usePhotoOutput();
+  /** Takes the photo, reads it on the phone and sends both to the server; Lightning adds the best match at once, Normal shows it first. */
+  const capture = () =>
+    run('Recognising', async () => {
+      const file = await photoOutput.capturePhotoToFile({ flashMode: 'off', enableShutterSound: false }, {});
+      const uri = file.filePath.startsWith('file://') ? file.filePath : `file://${file.filePath}`;
+      const read = readCard(await readLines(uri));
+      const image = await shrinkPhoto(uri);
+      const line = read.setCode && read.collectorNumber ? { set_code: read.setCode, collector_number: read.collectorNumber } : undefined;
+      let candidates = (
+        await recognizePhoto({ image, media_type: 'image/jpeg', collector_line: line, ignore_promos: settings.ignorePromos })
+      ).map((c) => c.printing);
+      // The server found nothing: the collector line the phone read still names the printing.
+      if (!candidates.length && line) {
+        candidates = await findPrinting(line.set_code, line.collector_number).then((p) => [p], () => []);
       }
-      const wanted = {
-        ...prefs,
-        ...(line.language ? { language: line.language } : {}),
-        ...(line.foil !== null ? { finish: line.foil ? 'foil' : 'nonfoil' } : {}),
-      };
-      setSetCode(line.setCode);
-      setNumber(line.collectorNumber);
-      setPrefs(wanted);
-      await lookUp(line.setCode, line.collectorNumber, wanted);
+      if (!candidates.length) throw new Error('No match. Hold the card flat in good light, or search by name.');
+      const choice = pickFor(candidates, read);
+      if (settings.mode === 'normal') return setPick(choice);
+      await add(choice);
     });
 
-  const add = () =>
-    run('Adding', async () => {
-      if (!skuId) return;
-      const item = await addToCollection(skuId, prefs.condition);
-      setAdded((list) => [{ item, undone: false }, ...list]);
-      setPrinting(null);
-      setNumber('');
-    });
+  // Live outline: the frame thread looks for the card about 12 times a second and hands its corners over here.
+  const watching = !props.paused && hasPermission && !!target && !choosingTarget && !pick && !searching;
+  const canCapture = watching && !busy;
+  // What the corner handler needs from the latest render; the frame thread keeps one handler.
+  const latest = useRef({ canCapture, capture, viewWidth });
+  useEffect(() => {
+    latest.current = { canCapture, capture, viewWidth };
+  });
+  const cameraView = useRef({ width: 1, height: 1 });
+  const handleCorners = useCallback((found: { shares: Quad; frame: { width: number; height: number } } | null) => {
+    const t = track.current;
+    if (!found) {
+      if (++t.misses < LOST_AFTER) return;
+      // The card left the view: the next one may be taken.
+      track.current = { samples: [], misses: t.misses, shown: null, waiting: false };
+      setWaiting(false);
+      return setOutline(null);
+    }
+    // The preview fills the view edge to edge. (The camera's own point conversion put the outline off screen on Android.)
+    const seen = coverQuad(found.shares, found.frame, cameraView.current);
+    const now = Date.now();
+    t.misses = 0;
+    t.shown = smoothQuad(t.shown, seen);
+    t.samples = [...t.samples.filter((s) => s.at >= now - 2 * HOLD_MS), { at: now, quad: t.shown }];
+    setOutline(t.shown);
+    const { canCapture: ready, capture: take, viewWidth: width } = latest.current;
+    if (ready && !t.waiting && isSteady(t.samples, now, HOLD_MS, WOBBLE * width)) {
+      t.waiting = true;
+      setWaiting(true);
+      take();
+    }
+  }, []);
+
+  // Outlines from before a pause do not count towards holding still.
+  useEffect(() => {
+    track.current = { ...track.current, samples: [], shown: null };
+  }, [watching]);
+
+  const lastRun = useMemo(() => createSynchronizable(0), []);
+  const reportDebug = useCallback((text: string) => {
+    setDebug(text);
+    // shortcut: tuning output for the Metro terminal; remove with the debug line.
+    console.warn(`[scan] ${text} | outline ${track.current.shown ? JSON.stringify(track.current.shown.map((p) => [Math.round(p.x), Math.round(p.y)])) : 'none'} | view ${Math.round(cameraView.current.width)}x${Math.round(cameraView.current.height)}`);
+  }, []);
+  const frameStats = useMemo(() => createSynchronizable({ frames: 0, cards: 0, since: 0 }), []);
+  const onFrame = useCallback(
+    (frame: Frame) => {
+      'worklet';
+      try {
+        const now = Date.now();
+        if (now - lastRun.getDirty() < DETECT_EVERY_MS) return;
+        lastRun.setBlocking(now);
+        // The GPU resizer needs Vulkan, which not every phone offers: sample the brightness (Y) plane instead.
+        const luma = frame.getPlanes()[0]!;
+        const quad = findCard(sampleLuma(new Uint8Array(luma.getPixelBuffer()), luma.width, luma.height, luma.bytesPerRow), DETECT.width, DETECT.height);
+        const s = frameStats.getDirty();
+        const stats = { frames: s.frames + 1, cards: s.cards + (quad ? 1 : 0), since: s.since || now };
+        if (now - stats.since > 1000) {
+          scheduleOnRN(reportDebug, `${stats.frames} frames/s, card in ${stats.cards}, frame ${frame.width}x${frame.height}`);
+          frameStats.setBlocking({ frames: 0, cards: 0, since: now });
+        } else frameStats.setBlocking(stats);
+        let found = null;
+        if (quad) {
+          found = { shares: scaleQuad(quad, 1 / DETECT.width, 1 / DETECT.height), frame: { width: frame.width, height: frame.height } };
+        }
+        scheduleOnRN(handleCorners, found);
+      } catch (e) {
+        scheduleOnRN(reportDebug, `frame error: ${String(e)}`);
+      } finally {
+        frame.dispose();
+      }
+    },
+    [lastRun, handleCorners, frameStats, reportDebug],
+  );
+  const frameOutput = useFrameOutput({
+    targetResolution: { width: 480, height: 640 },
+    pixelFormat: 'yuv',
+    // Upright frames, so the 3:4 detection image is not squeezed.
+    enablePhysicalBufferRotation: true,
+    onFrame: watching ? onFrame : undefined,
+  });
 
   const undo = (entry: Added) =>
     run('Undoing', async () => {
-      await undoAdd(entry.item);
+      await undoAdd(entry.item, entry.quantity);
       setAdded((list) => list.map((e) => (e === entry ? { ...e, undone: true } : e)));
     });
 
-  const count = added.filter((e) => !e.undone).length;
+  /** "Edit" in the scanned list: takes the card back out and opens its choice again (printing, finish, condition). */
+  const edit = (entry: Added) =>
+    run('Undoing', async () => {
+      await undoAdd(entry.item, entry.quantity);
+      setAdded((list) => list.map((e) => (e === entry ? { ...e, undone: true } : e)));
+      setShowSession(false);
+      setPick(entry.pick);
+    });
+
+  const count = added.filter((e) => !e.undone).reduce((sum, e) => sum + e.quantity, 0);
+  const condition = props.conditions.find((c) => c.id === settings.condition)?.code;
+  const describe = (p: Printing) => `${p.set_code.toUpperCase()} ${p.collector_number ?? ''}`;
+
+  const status = busy ? `${busy}…` : !outline ? 'Hold a card in view' : waiting ? 'Show the next card' : 'Hold still…';
+  // Under the card while there is one, else in the middle.
+  const statusTop = outline ? Math.max(...outline.map((p) => p.y)) + 16 : undefined;
+
+  if (!hasPermission) {
+    return (
+      <View style={[styles.pad, { flex: 1, justifyContent: 'center' }]}>
+        <Text style={styles.text}>tradeable. needs the camera to recognise your cards.</Text>
+        <Pressable style={styles.button} onPress={requestPermission} accessibilityRole="button">
+          <Text style={styles.buttonText}>Allow camera</Text>
+        </Pressable>
+      </View>
+    );
+  }
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={[styles.pad, { paddingTop: 56 }]}>
-      <View style={[styles.row, { justifyContent: 'space-between' }]}>
-        <Text style={styles.title}>
-          tradeable<Text style={styles.dot}>.</Text>
-        </Text>
-        <Pressable onPress={onSignedOut} accessibilityRole="button">
-          <Text style={styles.muted}>Sign out</Text>
-        </Pressable>
-      </View>
-      <Text style={styles.text}>{count} added this session</Text>
-
-      {canReadText ? (
-        permission?.granted ? (
-          <>
-            <View style={{ height: 180, borderRadius: 12, overflow: 'hidden' }}>
-              <CameraView ref={camera} style={{ flex: 1 }} facing="back" />
-            </View>
-            <Text style={styles.muted}>Fill the frame with the bottom-left corner: set code and number.</Text>
-            <Pressable style={styles.button} disabled={!!busy} onPress={scan} accessibilityRole="button">
-              <Text style={styles.buttonText}>Scan</Text>
-            </Pressable>
-          </>
-        ) : (
-          <Pressable style={styles.button} onPress={requestPermission} accessibilityRole="button">
-            <Text style={styles.buttonText}>Allow camera</Text>
-          </Pressable>
-        )
-      ) : (
-        <Text style={styles.muted}>Camera scanning needs the development build. Type the set code and number.</Text>
+    <View
+      style={{ flex: 1, backgroundColor: 'black' }}
+      onLayout={(e) => (cameraView.current = { width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
+    >
+      <Camera
+        ref={camera}
+        style={{ flex: 1 }}
+        device="back"
+        isActive
+        outputs={[photoOutput, frameOutput]}
+        // The app stays portrait: keep frames and photos portrait too, however the phone is turned.
+        orientationSource="interface"
+        torchMode={cameraRunning && torch !== null ? (torch ? 'on' : 'off') : undefined}
+        onStarted={() => setCameraRunning(true)}
+        onStopped={() => setCameraRunning(false)}
+      />
+      {watching && outline && (
+        <Svg pointerEvents="none" style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}>
+          <Polygon
+            points={outline.map((p) => `${p.x},${p.y}`).join(' ')}
+            fill="none"
+            stroke={colors.green}
+            strokeWidth={4}
+            strokeLinejoin="round"
+          />
+        </Svg>
       )}
 
-      <View style={styles.row}>
-        <TextInput
-          style={[styles.input, { flex: 1 }]}
-          placeholder="Set (MH3)"
-          placeholderTextColor="#9A8FA3"
-          autoCapitalize="characters"
-          autoCorrect={false}
-          value={setCode}
-          onChangeText={setSetCode}
-        />
-        <TextInput
-          style={[styles.input, { flex: 1 }]}
-          placeholder="Number"
-          placeholderTextColor="#9A8FA3"
-          autoCapitalize="none"
-          autoCorrect={false}
-          value={number}
-          onChangeText={setNumber}
-        />
-        <Pressable
-          style={[styles.button, styles.secondary, { paddingHorizontal: 16 }]}
-          disabled={!!busy || !setCode || !number}
-          onPress={() => run('Looking up', () => lookUp(setCode, number, prefs))}
-          accessibilityRole="button"
-        >
-          <Text style={styles.buttonText}>Find</Text>
-        </Pressable>
-      </View>
-
-      {busy && <Text style={styles.muted}>{busy}…</Text>}
-      {message && <Text style={styles.error}>{message}</Text>}
-
-      {printing && (
-        <View style={{ gap: 10 }}>
-          <View style={styles.row}>
-            <Image
-              source={imageUrl(printing.images.front?.normal)}
-              style={{ width: 120, height: 168, borderRadius: 8, backgroundColor: colors.mauve }}
-              contentFit="cover"
-              accessibilityLabel={printing.product_name}
-            />
-            <View style={{ flex: 1, gap: 4 }}>
-              <Text style={[styles.text, { fontWeight: '700' }]}>{printing.product_name}</Text>
-              <Text style={styles.muted}>
-                {printing.set_name} · {printing.set_code.toUpperCase()} {printing.collector_number}
-              </Text>
-            </View>
+      {/* Top: mode, light, scan settings; then the count of this session. */}
+      <View style={{ position: 'absolute', top: 48, left: 12, right: 12, gap: 8 }}>
+        <View style={[styles.row, { justifyContent: 'space-between' }]}>
+          <View style={[styles.pill, styles.row, { padding: 4, paddingHorizontal: 4 }]}>
+            {(['lightning', 'normal'] as const).map((mode) => (
+              <Pressable
+                key={mode}
+                onPress={() => props.onSettingsChange({ ...settings, mode })}
+                accessibilityRole="button"
+                accessibilityState={{ selected: settings.mode === mode }}
+                style={[styles.chip, { backgroundColor: settings.mode === mode ? colors.purple : 'transparent' }]}
+              >
+                <Text style={styles.text}>{mode === 'lightning' ? '⚡ Lightning' : 'Normal'}</Text>
+              </Pressable>
+            ))}
           </View>
-          <Chips
-            items={printing.skus
-              .filter((s) => s.category === 'single' && s.is_active)
-              .map((s) => ({ key: s.id, label: `${s.finish ?? 'nonfoil'} · ${s.language}` }))}
-            selected={skuId}
-            onSelect={(id) => {
-              const sku = printing.skus.find((s) => s.id === id);
-              setSkuId(id);
-              if (sku) setPrefs((p) => ({ ...p, finish: sku.finish ?? 'nonfoil', language: sku.language }));
-            }}
-          />
-          <Chips
-            items={conditionList.map((c) => ({ key: String(c.id), label: c.code }))}
-            selected={String(prefs.condition)}
-            onSelect={(id) => setPrefs((p) => ({ ...p, condition: Number(id) }))}
-          />
-          <Pressable style={styles.button} disabled={!!busy || !skuId} onPress={add} accessibilityRole="button">
-            <Text style={styles.buttonText}>Add to collection</Text>
-          </Pressable>
+          <View style={styles.row}>
+            <Pressable
+              onPress={() => setTorch((on) => !on)}
+              accessibilityRole="button"
+              accessibilityLabel={torch ? 'Turn light off' : 'Turn light on'}
+              style={[styles.pill, { paddingHorizontal: 10 }]}
+            >
+              <Ionicons name={torch ? 'bulb' : 'bulb-outline'} size={22} color={torch ? colors.green : colors.text} />
+            </Pressable>
+            <Pressable onPress={props.onOpenSettings} accessibilityRole="button" accessibilityLabel="Scan settings" style={[styles.pill, { paddingHorizontal: 10 }]}>
+              <Ionicons name="options-outline" size={22} color={colors.text} />
+            </Pressable>
+          </View>
         </View>
+        {added.length > 0 && (
+          <Pressable onPress={() => setShowSession(true)} accessibilityRole="button" style={[styles.pill, { alignSelf: 'flex-end' }]}>
+            <Text style={styles.text}>{count} scanned</Text>
+          </Pressable>
+        )}
+      </View>
+
+      {/* Middle, or under the card: what is going on. */}
+      <View
+        pointerEvents="box-none"
+        style={{
+          position: 'absolute',
+          left: 24,
+          right: 24,
+          alignItems: 'center',
+          gap: 12,
+          ...(statusTop === undefined ? { top: 0, bottom: 0, justifyContent: 'center' } : { top: statusTop }),
+        }}
+      >
+        <Text style={[styles.text, { textShadowColor: 'black', textShadowRadius: 4 }]}>{status}</Text>
+        {__DEV__ && (
+          <Text style={[styles.muted, { textShadowColor: 'black', textShadowRadius: 4 }]}>
+            {debug || `no camera frames yet · ${watching ? 'watching' : 'paused'} · camera ${cameraRunning ? 'running' : 'not started'}`}
+          </Text>
+        )}
+        {message && (
+          <Pressable onPress={() => setSearching(true)} style={styles.pill} accessibilityRole="button">
+            <Text style={styles.error}>{message}</Text>
+          </Pressable>
+        )}
+      </View>
+
+      {/* Manual shutter: scans what the camera shows when the outline does not find the card. */}
+      {canCapture && (
+        <Pressable
+          onPress={capture}
+          accessibilityRole="button"
+          accessibilityLabel="Scan now"
+          style={{ position: 'absolute', bottom: 64, alignSelf: 'center', width: 60, height: 60, borderRadius: 30, borderWidth: 4, borderColor: colors.text, backgroundColor: 'rgba(255,255,255,0.25)' }}
+        />
       )}
 
-      {added.map((entry) => (
-        <View key={`${entry.item.id}-${added.indexOf(entry)}`} style={[styles.row, { justifyContent: 'space-between' }]}>
-          <Text style={[styles.text, { flex: 1 }, entry.undone && { textDecorationLine: 'line-through', opacity: 0.5 }]}>
-            {entry.item.card ? `${entry.item.card.display_name} · ${entry.item.card.set_code.toUpperCase()} ${entry.item.card.collector_number ?? ''}` : 'Card'}
+      {/* Bottom: where the batch goes and the defaults in use. */}
+      <View style={[styles.row, { position: 'absolute', bottom: 12, left: 12, right: 12, justifyContent: 'space-between' }]}>
+        <Pressable onPress={() => setChangingTarget(true)} accessibilityRole="button" accessibilityLabel="Change where this batch goes" style={styles.pill}>
+          <Text style={styles.text}>
+            To <Text style={{ color: colors.green, fontWeight: '700' }}>{target?.name ?? '…'}</Text> ›
           </Text>
-          {!entry.undone && (
-            <Pressable onPress={() => undo(entry)} disabled={!!busy} accessibilityRole="button">
-              <Text style={{ color: colors.green }}>Undo</Text>
-            </Pressable>
-          )}
-        </View>
-      ))}
-    </ScrollView>
-  );
-}
-
-function Chips(props: { items: { key: string; label: string }[]; selected: string | null; onSelect: (key: string) => void }) {
-  return (
-    <View style={[styles.row, { flexWrap: 'wrap' }]}>
-      {props.items.map((item) => (
-        <Pressable
-          key={item.key}
-          style={[styles.chip, item.key === props.selected && styles.chipOn]}
-          onPress={() => props.onSelect(item.key)}
-          accessibilityRole="button"
-          accessibilityState={{ selected: item.key === props.selected }}
-        >
-          <Text style={styles.text}>{item.label}</Text>
         </Pressable>
-      ))}
+        <Pressable onPress={props.onOpenSettings} accessibilityRole="button" accessibilityLabel="Scan defaults" style={styles.pill}>
+          <Text style={styles.text}>{defaultsSummary(settings, condition)}</Text>
+        </Pressable>
+      </View>
+
+
+      {pick && target && (
+        <ResultSheet
+          pick={pick}
+          onChange={setPick}
+          conditions={props.conditions}
+          preferFoil={settings.preferFoil}
+          targetName={target.name}
+          busy={!!busy}
+          onAdd={() =>
+            run('Adding', async () => {
+              await add(pick);
+              setPick(null);
+            })
+          }
+          onSearch={() => {
+            setPick(null);
+            setSearching(true);
+          }}
+          onClose={() => {
+            // "Scan again": the same card may be photographed again at once.
+            setPick(null);
+            track.current = { ...track.current, waiting: false, samples: [] };
+            setWaiting(false);
+          }}
+        />
+      )}
+
+      {searching && (
+        <NameSearch
+          onCancel={() => setSearching(false)}
+          onError={(e) => (e instanceof ApiError && e.status === 401 ? props.onSignedOut() : setMessage(e instanceof Error ? e.message : String(e)))}
+          onPicked={(printings) => {
+            setSearching(false);
+            setMessage(null);
+            setPick(pickFor(printings, null));
+          }}
+        />
+      )}
+
+      {choosingTarget && (
+        <BatchSheet
+          folders={folders}
+          lastFolderId={lastFolder}
+          current={target}
+          onChoose={(t) => {
+            setChosenTarget(t);
+            setChangingTarget(false);
+          }}
+          onClose={target ? () => setChangingTarget(false) : undefined}
+        />
+      )}
+
+      {showSession && (
+        <Sheet onClose={() => setShowSession(false)}>
+          <View style={[styles.row, { justifyContent: 'space-between' }]}>
+            <Text style={[styles.text, { fontWeight: '700' }]}>Scanned this session · {count}</Text>
+            <Pressable onPress={() => setShowSession(false)} accessibilityRole="button">
+              <Text style={{ color: colors.green }}>Done</Text>
+            </Pressable>
+          </View>
+          {added.map((entry, i) => (
+            <View key={`${entry.item.id}-${i}`} style={[styles.row, { justifyContent: 'space-between' }]}>
+              <Text style={[styles.text, { flex: 1 }, entry.undone && { textDecorationLine: 'line-through', opacity: 0.5 }]}>
+                {entry.quantity > 1 ? `${entry.quantity}× ` : ''}
+                {entry.pick.candidates[entry.pick.chosen].product_name} · {describe(entry.pick.candidates[entry.pick.chosen])}
+              </Text>
+              {!entry.undone && (
+                <View style={[styles.row, { gap: 16 }]}>
+                  <Pressable onPress={() => edit(entry)} disabled={!!busy} accessibilityRole="button" accessibilityLabel="Edit this card">
+                    <Text style={{ color: colors.green, fontWeight: '700' }}>Edit</Text>
+                  </Pressable>
+                  <Pressable onPress={() => undo(entry)} disabled={!!busy} accessibilityRole="button" accessibilityLabel="Remove this card">
+                    <Text style={{ color: colors.muted }}>Remove</Text>
+                  </Pressable>
+                </View>
+              )}
+            </View>
+          ))}
+        </Sheet>
+      )}
     </View>
   );
 }
