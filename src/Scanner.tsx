@@ -49,8 +49,10 @@ function sampleLuma(plane: Uint8Array, width: number, height: number, bytesPerRo
   }
   return out;
 }
-/** The outline must hold still this long before the photo is taken. */
-const HOLD_MS = 500;
+/** The outline must stay roughly in place this long before the photo is taken (a hand-held card always wobbles). */
+const HOLD_MS = 200;
+/** How far the corners may move meanwhile, as a share of the screen width. */
+const WOBBLE = 0.1;
 /** Detections without a card before the outline goes away. */
 const LOST_AFTER = 3;
 
@@ -189,7 +191,7 @@ export function Scanner(props: {
     t.samples = [...t.samples.filter((s) => s.at >= now - 2 * HOLD_MS), { at: now, quad: t.shown }];
     setOutline(t.shown);
     const { canCapture: ready, capture: take, viewWidth: width } = latest.current;
-    if (ready && !t.waiting && isSteady(t.samples, now, HOLD_MS, 0.03 * width)) {
+    if (ready && !t.waiting && isSteady(t.samples, now, HOLD_MS, WOBBLE * width)) {
       t.waiting = true;
       setWaiting(true);
       take();
