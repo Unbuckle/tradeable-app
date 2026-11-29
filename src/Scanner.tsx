@@ -436,11 +436,12 @@ export function Scanner(props: {
             setChosenTarget(t);
             setChangingTarget(false);
           }}
+          onClose={target ? () => setChangingTarget(false) : undefined}
         />
       )}
 
       {showSession && (
-        <Sheet>
+        <Sheet onClose={() => setShowSession(false)}>
           <View style={[styles.row, { justifyContent: 'space-between' }]}>
             <Text style={[styles.text, { fontWeight: '700' }]}>Scanned this session · {count}</Text>
             <Pressable onPress={() => setShowSession(false)} accessibilityRole="button">

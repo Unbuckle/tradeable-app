@@ -26,7 +26,7 @@ export function NameSearch(props: { onPicked: (printings: Printing[]) => void; o
     });
 
   return (
-    <Sheet>
+    <Sheet onClose={props.onCancel}>
       <View style={[styles.row, { justifyContent: 'space-between' }]}>
         <Text style={[styles.text, { fontWeight: '700' }]}>Search by name</Text>
         <Pressable onPress={props.onCancel} accessibilityRole="button">

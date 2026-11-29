@@ -50,7 +50,7 @@ export function ResultSheet(props: {
     set({ chosen: index, finish: wantedFinish(pick.candidates[index].skus, props.preferFoil, pick.foilMark) });
 
   return (
-    <Sheet>
+    <Sheet onClose={props.onClose}>
       <View style={[styles.row, { alignItems: 'flex-start', gap: 14 }]}>
         <Image
           source={imageUrl(printing.images.front?.normal)}

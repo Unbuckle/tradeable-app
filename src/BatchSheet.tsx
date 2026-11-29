@@ -16,6 +16,8 @@ export function BatchSheet(props: {
   lastFolderId: string | null;
   current: Target | undefined;
   onChoose: (target: Target) => void;
+  /** Set when a target is already chosen, so the sheet may be dismissed. */
+  onClose?: () => void;
 }) {
   const [all, setAll] = useState(false);
   const last = props.folders.find((f) => f.id === props.lastFolderId);
@@ -37,7 +39,7 @@ export function BatchSheet(props: {
     );
   };
   return (
-    <Sheet>
+    <Sheet onClose={props.onClose}>
       <Text style={[styles.text, { fontSize: 20, fontWeight: '700' }]}>Where should this batch go?</Text>
       {option({ folderId: null, name: 'Unsorted' }, 'Sort later, on the phone or the website')}
       {last && option({ folderId: last.id, name: last.name }, 'Last used')}
