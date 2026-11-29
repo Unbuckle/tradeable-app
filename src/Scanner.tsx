@@ -77,6 +77,12 @@ export function Scanner(props: {
   const [pick, setPick] = useState<Pick | null>(null);
   const [searching, setSearching] = useState(false);
   const [note, setNote] = useState<Added | null>(null);
+  // The "Added … Wrong?" note goes away by itself; the "N scanned" list keeps Undo for later.
+  useEffect(() => {
+    if (!note) return;
+    const timer = setTimeout(() => setNote(null), 6000);
+    return () => clearTimeout(timer);
+  }, [note]);
   const [added, setAdded] = useState<Added[]>([]);
   const [showSession, setShowSession] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
