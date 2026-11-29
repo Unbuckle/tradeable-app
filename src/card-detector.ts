@@ -28,7 +28,7 @@ export function findCard(luma: Uint8Array, width: number, height: number): Quad 
   OpenCV.dilate(gray, gray, kernel, Point.create(-1, -1), 1, BorderTypes.BORDER_CONSTANT, Scalar.create(0));
 
   const contours = MatVector.create();
-  OpenCV.findContours(gray, contours, RetrievalModes.RETR_EXTERNAL, ContourApproximationModes.CHAIN_APPROX_SIMPLE);
+  OpenCV.findContours(gray, contours, RetrievalModes.RETR_LIST, ContourApproximationModes.CHAIN_APPROX_SIMPLE);
   const largest: { contour: Mat; area: number }[] = [];
   for (let i = 0; i < contours.length; i++) {
     const contour = contours.get(i);
@@ -36,7 +36,9 @@ export function findCard(luma: Uint8Array, width: number, height: number): Quad 
   }
   largest.sort((a, b) => b.area - a.area);
 
-  for (const { contour } of largest.slice(0, 3)) {
+  // Not only the outermost outlines: on a play mat the card sits inside a bigger one. Skip what is too big to be a card.
+  const candidates = largest.filter((c) => c.area <= 0.7 * width * height).slice(0, 5);
+  for (const { contour } of candidates) {
     const hull = Mat.create(0, 0, DataTypes.CV_32S);
     OpenCV.convexHull(contour, hull);
     const length = OpenCV.arcLength(hull, true).value;

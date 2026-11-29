@@ -16,6 +16,8 @@ const MIN_RATIO = 0.6;
 const MAX_RATIO = 0.85;
 /** The card must fill at least this share of the frame, as on the server. */
 const MIN_AREA = 0.08;
+/** The screen shows about two thirds of the frame's width, so a card never fills more of the frame than this; bigger outlines are the table or the play mat. */
+const MAX_AREA = 0.6;
 
 /**
  * Clockwise on screen from the corner nearest the top-left. Sorting by angle keeps four distinct corners
@@ -57,7 +59,8 @@ export function sideRatio(quad: Quad): number {
 export function isCardShaped(quad: Quad, width: number, height: number): boolean {
   'worklet';
   const ratio = sideRatio(quad);
-  return polygonArea(quad) >= MIN_AREA * width * height && ratio >= MIN_RATIO && ratio <= MAX_RATIO;
+  const area = polygonArea(quad) / (width * height);
+  return area >= MIN_AREA && area <= MAX_AREA && ratio >= MIN_RATIO && ratio <= MAX_RATIO;
 }
 
 /** Corners of OpenCV's rotated rectangle (centre, size, angle in degrees), as in the server's card finder. */

@@ -6,7 +6,6 @@ import {
   Camera,
   type CameraRef,
   type Frame,
-  type Point,
   useCameraPermission,
   useFrameOutput,
   usePhotoOutput,
@@ -171,8 +170,7 @@ export function Scanner(props: {
     latest.current = { canCapture, capture, viewWidth };
   });
   const cameraView = useRef({ width: 1, height: 1 });
-  const mapError = useRef('');
-  const handleCorners = useCallback((found: { corners: Point[] | null; shares: Quad; frame: { width: number; height: number } } | null) => {
+  const handleCorners = useCallback((found: { shares: Quad; frame: { width: number; height: number } } | null) => {
     const t = track.current;
     if (!found) {
       if (++t.misses < LOST_AFTER) return;
@@ -181,14 +179,8 @@ export function Scanner(props: {
       setWaiting(false);
       return setOutline(null);
     }
-    let seen: Quad;
-    try {
-      seen = found.corners!.map((p) => camera.current!.convertCameraPointToViewPoint(p));
-    } catch (e) {
-      // The camera's own mapping is not available (yet): the preview fills the view edge to edge, so map by hand.
-      seen = coverQuad(found.shares, found.frame, cameraView.current);
-      mapError.current = String(e);
-    }
+    // The preview fills the view edge to edge. (The camera's own point conversion put the outline off screen on Android.)
+    const seen = coverQuad(found.shares, found.frame, cameraView.current);
     const now = Date.now();
     t.misses = 0;
     t.shown = smoothQuad(t.shown, seen);
@@ -211,7 +203,7 @@ export function Scanner(props: {
   const reportDebug = useCallback((text: string) => {
     setDebug(text);
     // shortcut: tuning output for the Metro terminal; remove with the debug line.
-    console.warn(`[scan] ${text} | outline ${track.current.shown ? JSON.stringify(track.current.shown.map((p) => [Math.round(p.x), Math.round(p.y)])) : 'none'} | view ${Math.round(cameraView.current.width)}x${Math.round(cameraView.current.height)} | ${mapError.current}`);
+    console.warn(`[scan] ${text} | outline ${track.current.shown ? JSON.stringify(track.current.shown.map((p) => [Math.round(p.x), Math.round(p.y)])) : 'none'} | view ${Math.round(cameraView.current.width)}x${Math.round(cameraView.current.height)}`);
   }, []);
   const frameStats = useMemo(() => createSynchronizable({ frames: 0, cards: 0, since: 0 }), []);
   const onFrame = useCallback(
@@ -232,13 +224,7 @@ export function Scanner(props: {
         } else frameStats.setBlocking(stats);
         let found = null;
         if (quad) {
-          let corners: Point[] | null = null;
-          try {
-            corners = scaleQuad(quad, frame.width / DETECT.width, frame.height / DETECT.height).map((p) => frame.convertFramePointToCameraPoint(p));
-          } catch {
-            // mapped on the JS side instead
-          }
-          found = { corners, shares: scaleQuad(quad, 1 / DETECT.width, 1 / DETECT.height), frame: { width: frame.width, height: frame.height } };
+          found = { shares: scaleQuad(quad, 1 / DETECT.width, 1 / DETECT.height), frame: { width: frame.width, height: frame.height } };
         }
         scheduleOnRN(handleCorners, found);
       } catch (e) {
