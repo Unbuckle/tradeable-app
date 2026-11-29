@@ -11,7 +11,6 @@ import {
   useFrameOutput,
   usePhotoOutput,
 } from 'react-native-vision-camera';
-import { useResizer } from 'react-native-vision-camera-resizer';
 import { createSynchronizable, scheduleOnRN } from 'react-native-worklets';
 import { ApiError, type CollectionItem, type Printing, type Schemas } from './api';
 import { findCard } from './card-detector';
@@ -39,6 +38,17 @@ interface Added {
 /** The small portrait image the outline is looked for in, about 12 times a second. */
 const DETECT = { width: 192, height: 256 };
 const DETECT_EVERY_MS = 80;
+
+/** Every n-th pixel of a camera brightness plane, as a DETECT-sized grayscale image for the card finder. */
+function sampleLuma(plane: Uint8Array, width: number, height: number, bytesPerRow: number): Uint8Array {
+  'worklet';
+  const out = new Uint8Array(DETECT.width * DETECT.height);
+  for (let y = 0; y < DETECT.height; y++) {
+    const row = Math.floor((y * height) / DETECT.height) * bytesPerRow;
+    for (let x = 0; x < DETECT.width; x++) out[y * DETECT.width + x] = plane[row + Math.floor((x * width) / DETECT.width)]!;
+  }
+  return out;
+}
 /** The outline must hold still this long before the photo is taken. */
 const HOLD_MS = 500;
 /** Detections without a card before the outline goes away. */
@@ -191,7 +201,6 @@ export function Scanner(props: {
     track.current = { ...track.current, samples: [], shown: null };
   }, [watching]);
 
-  const { resizer } = useResizer({ ...DETECT, channelOrder: 'rgb', dataType: 'uint8', scaleMode: 'stretch', pixelLayout: 'interleaved' });
   const lastRun = useMemo(() => createSynchronizable(0), []);
   const reportDebug = useCallback((text: string) => setDebug(text), []);
   const frameStats = useMemo(() => createSynchronizable({ frames: 0, cards: 0, since: 0 }), []);
@@ -200,20 +209,11 @@ export function Scanner(props: {
       'worklet';
       try {
         const now = Date.now();
-        const seen = frameStats.getDirty();
-        if (!resizer) {
-          // shortcut: diagnostics while tuning on a phone; remove with the debug line.
-          if (now - (seen.since || now) > 1000) {
-            scheduleOnRN(reportDebug, 'frames arrive, but the resizer is not ready');
-            frameStats.setBlocking({ frames: 0, cards: 0, since: now });
-          } else if (!seen.since) frameStats.setBlocking({ ...seen, since: now });
-          return;
-        }
         if (now - lastRun.getDirty() < DETECT_EVERY_MS) return;
         lastRun.setBlocking(now);
-        const small = resizer.resize(frame);
-        const quad = findCard(new Uint8Array(small.getPixelBuffer()), DETECT.width, DETECT.height);
-        small.dispose();
+        // The GPU resizer needs Vulkan, which not every phone offers: sample the brightness (Y) plane instead.
+        const luma = frame.getPlanes()[0]!;
+        const quad = findCard(sampleLuma(new Uint8Array(luma.getPixelBuffer()), luma.width, luma.height, luma.bytesPerRow), DETECT.width, DETECT.height);
         const s = frameStats.getDirty();
         const stats = { frames: s.frames + 1, cards: s.cards + (quad ? 1 : 0), since: s.since || now };
         if (now - stats.since > 1000) {
@@ -228,7 +228,7 @@ export function Scanner(props: {
         frame.dispose();
       }
     },
-    [resizer, lastRun, handleCorners, frameStats, reportDebug],
+    [lastRun, handleCorners, frameStats, reportDebug],
   );
   const frameOutput = useFrameOutput({
     targetResolution: { width: 480, height: 640 },
@@ -350,7 +350,7 @@ export function Scanner(props: {
         <Text style={[styles.text, { textShadowColor: 'black', textShadowRadius: 4 }]}>{status}</Text>
         {__DEV__ && (
           <Text style={[styles.muted, { textShadowColor: 'black', textShadowRadius: 4 }]}>
-            {debug || `no camera frames yet · ${watching ? 'watching' : 'paused'} · resizer ${resizer ? 'ready' : 'not ready'} · camera ${cameraRunning ? 'running' : 'not started'}`}
+            {debug || `no camera frames yet · ${watching ? 'watching' : 'paused'} · camera ${cameraRunning ? 'running' : 'not started'}`}
           </Text>
         )}
         {message && (

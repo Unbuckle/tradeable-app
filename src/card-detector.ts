@@ -1,6 +1,5 @@
 import {
   BorderTypes,
-  ColorConversionCodes,
   ContourApproximationModes,
   DataTypes,
   Mat,
@@ -16,15 +15,13 @@ import {
 import { isCardShaped, orderCorners, type Quad, rotatedBox, sideRatio } from './card-outline';
 
 /**
- * The largest card-shaped outline in a small RGB image, or null: the live version of the server's card finder
+ * The largest card-shaped outline in a small grayscale image, or null: the live version of the server's card finder
  * (nexustcg `src/infrastructure/recognition/card-finder.ts`) with one edge map instead of five, to keep up
  * with the camera. Runs on the camera's frame thread.
  */
-export function findCard(rgb: Uint8Array, width: number, height: number): Quad | null {
+export function findCard(luma: Uint8Array, width: number, height: number): Quad | null {
   'worklet';
-  const source = Mat.createFromBuffer('uint8', height, width, 3, rgb);
-  const gray = Mat.create(0, 0, DataTypes.CV_8U);
-  OpenCV.cvtColor(source, gray, ColorConversionCodes.COLOR_RGB2GRAY);
+  const gray = Mat.createFromBuffer('uint8', height, width, 1, luma);
   OpenCV.GaussianBlur(gray, gray, Size.create(5, 5), 0);
   OpenCV.Canny(gray, gray, 50, 150);
   const kernel = OpenCV.getStructuringElement(MorphShapes.MORPH_RECT, Size.create(3, 3));
